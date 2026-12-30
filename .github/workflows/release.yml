@@ -1,0 +1,87 @@
+name: release
+
+# On a v* tag: build static binaries for four platforms, write SHA-256 checksums,
+# give every binary SLSA build provenance, sign the checksums file keylessly,
+# verify all of it, then publish a GitHub release.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  COSIGN_VERSION: v3.1.7
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # OIDC token for provenance and cosign
+      attestations: write # store provenance in GitHub's attestation API
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: app/go.mod
+          cache: false
+
+      - name: Test
+        working-directory: app
+        run: go test -race -count=1 ./...
+
+      - name: Build binaries and checksums
+        working-directory: app
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p ../dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*} arch=${target#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false \
+              -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+              -o "../dist/ssc-app_${VERSION}_${os}_${arch}" .
+          done
+          cd ../dist && sha256sum ssc-app_* > checksums.txt && cat checksums.txt
+
+      - name: SLSA build provenance for every binary
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # Signing the checksums file covers every binary listed in it.
+      - name: Sign checksums (keyless)
+        run: cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
+
+      - name: Verify before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          cosign verify-blob --bundle dist/checksums.txt.sigstore.json \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" dist/checksums.txt
+          for f in dist/ssc-app_*; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" > /dev/null
+            echo "provenance OK: $f"
+          done
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
