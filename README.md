@@ -3,8 +3,9 @@
 [![ci](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/ci.yml/badge.svg)](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/ci.yml)
 
 A reference software supply chain for a container image, built on GitHub Actions and Sigstore.
-Each image on `main` is tested, scanned, given an SBOM, signed keylessly and verified, and
-it can be traced back to the commit and workflow run that built it. No signing keys or cloud
+Each image on `main` is tested, scanned, given an SBOM and SLSA build provenance, signed
+keylessly and verified, and it can be traced back to the commit and workflow run that built
+it. Tagged releases ship binaries with checksums, provenance and a signature. No signing keys or cloud
 credentials are stored anywhere.
 
 The application is deliberately tiny (a Go HTTP service). The pipeline around it is the project.
@@ -24,7 +25,15 @@ The application is deliberately tiny (a Go HTTP service). The pipeline around it
         Syft   -> SPDX JSON SBOM (also a workflow artifact)
         cosign sign      (keyless: GitHub OIDC -> Fulcio cert -> Rekor log)
         cosign attest    (SBOM as a signed in-toto attestation)
-        cosign verify / verify-attestation against this workflow's identity
+        actions/attest   (SLSA build provenance, in GitHub and next to the image in GHCR)
+        cosign verify / verify-attestation / gh attestation verify,
+          all pinned to this workflow's identity on main
+
+ push tag v*  (release.yml)
+   go test -> build linux/darwin x amd64/arm64 -> checksums.txt
+   actions/attest   (SLSA provenance for every binary)
+   cosign sign-blob (checksums.txt, keyless, Sigstore bundle)
+   verify all of it -> GitHub release
 ```
 
 Pull requests run everything up to and including the Trivy gate, but never push or sign.
@@ -47,8 +56,35 @@ cosign verify-attestation --type spdxjson \
   | jq -r '.payload' | base64 -d | jq '.predicate.packages[].name'
 ```
 
+Check where it came from (SLSA provenance) with the GitHub CLI:
+
+```bash
+gh attestation verify oci://$IMAGE --repo Hayzedak/secure-supply-chain \
+  --signer-workflow Hayzedak/secure-supply-chain/.github/workflows/ci.yml \
+  --source-ref refs/heads/main
+```
+
 The identity check is what matters. A valid signature from some other workflow, fork or
 person fails verification.
+
+## Verify a release binary
+
+```bash
+TAG=v0.1.0
+gh release download "$TAG" -R Hayzedak/secure-supply-chain -p 'ssc-app_*_linux_amd64' -p 'checksums.txt*'
+
+# 1. The checksums file was signed by the release workflow for this tag
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/Hayzedak/secure-supply-chain/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+
+# 2. The binary matches the signed checksums
+sha256sum --ignore-missing -c checksums.txt
+
+# 3. The binary has provenance from this repo's release workflow
+gh attestation verify "ssc-app_${TAG}_linux_amd64" --repo Hayzedak/secure-supply-chain \
+  --signer-workflow Hayzedak/secure-supply-chain/.github/workflows/release.yml
+```
 
 ## Hardening choices
 
@@ -76,7 +112,7 @@ cd app && go test -race ./...
 
 ## Roadmap
 
-Next: SLSA provenance, Kyverno admission control that only admits images signed by this
+Next: Kyverno admission control that only admits images signed by this
 workflow, GitHub OIDC to AWS with no access keys, and continuous re-scanning.
 See [docs/roadmap.md](docs/roadmap.md).
 
