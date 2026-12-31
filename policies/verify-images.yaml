@@ -1,0 +1,66 @@
+# Admission control for namespaces labelled supply-chain.hayzedak.dev/enforce=true.
+# Every container image must be:
+#   1. signed keylessly by this repo's ci.yml workflow on main,
+#   2. carry an SPDX SBOM attestation signed by the same identity, and
+#   3. for this repo's own image, carry SLSA build provenance from that workflow.
+# Tags are rewritten to the verified digest, so what runs is exactly what was checked.
+#
+# ImageValidatingPolicy is Kyverno's CEL-based image policy type (policies.kyverno.io),
+# which replaces verifyImages rules in the deprecated kyverno.io/v1 ClusterPolicy.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-supply-chain
+  annotations:
+    policies.kyverno.io/title: Verify signature, SBOM and provenance
+    policies.kyverno.io/category: Supply Chain Security
+    policies.kyverno.io/severity: high
+spec:
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        supply-chain.hayzedak.dev/enforce: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchImageReferences:
+    - glob: "*"
+  validationConfigurations:
+    mutateDigest: true
+    verifyDigest: true
+    required: true
+  attestors:
+    - name: ci
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+    - name: provenance
+      intoto:
+        type: https://slsa.dev/provenance/v1
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.ci])).all(e, e > 0)
+      message: every image must be signed by Hayzedak/secure-supply-chain ci.yml on main
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.sbom, [attestors.ci])).all(e, e > 0) &&
+        images.containers.map(image,
+          size(extractPayload(image, attestations.sbom).predicate.packages) > 0).all(e, e)
+      message: every image must have a signed, non-empty SPDX SBOM from the same workflow
+    - expression: >-
+        images.containers.filter(image, image.startsWith('ghcr.io/hayzedak/secure-supply-chain')).all(image,
+          verifyAttestationSignatures(image, attestations.provenance, [attestors.ci]) > 0)
+      message: the secure-supply-chain image must have SLSA build provenance from ci.yml on main
