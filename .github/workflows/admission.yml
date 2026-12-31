@@ -73,7 +73,7 @@ jobs:
             kubectl apply -f policies/verify-images.yaml && break
             echo "webhook not ready yet ($i/30)"; sleep 5
           done
-          kubectl wait imagevalidatingpolicy/verify-supply-chain --for=condition=Ready --timeout=180s
+          kubectl wait imagevalidatingpolicy/verify-supply-chain --for=jsonpath='{.status.ready}'=true --timeout=180s
 
       - name: Admission tests
         run: tests/admission.sh
