@@ -1,0 +1,80 @@
+name: admission
+
+# Spins up a kind cluster with Kyverno, applies policies/verify-images.yaml and
+# proves that the signed image is admitted (and pinned to its digest) while an
+# unsigned image and an image signed by someone else are rejected.
+# Runs after every successful ci run on main (so the latest image is signed),
+# on pushes and PRs that touch the policy or tests, daily, and on demand.
+
+on:
+  push:
+    paths: [policies/**, tests/admission.sh, .github/workflows/admission.yml]
+  pull_request:
+    paths: [policies/**, tests/admission.sh, .github/workflows/admission.yml]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: admission-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KIND_NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  KUBECTL_VERSION: v1.38.0
+  KUBECTL_SHA256: 1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+  KYVERNO_VERSION: v1.20.0
+  KYVERNO_INSTALL_SHA256: a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
+  NGINX_DIGEST: 5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+
+jobs:
+  kind:
+    name: kind + Kyverno admission tests
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install kind and kubectl (checksum-verified)
+        run: |
+          curl -fsSLo kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  kind" | sha256sum -c -
+          curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          echo "${KUBECTL_SHA256}  kubectl" | sha256sum -c -
+          sudo install kind kubectl /usr/local/bin/ && rm kind kubectl
+
+      - name: Create cluster
+        run: kind create cluster --image "$KIND_NODE_IMAGE" --wait 120s
+
+      - name: Install Kyverno (checksum-verified manifest)
+        run: |
+          curl -fsSLo kyverno.yaml "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}/install.yaml"
+          echo "${KYVERNO_INSTALL_SHA256}  kyverno.yaml" | sha256sum -c -
+          kubectl create -f kyverno.yaml > /dev/null
+          kubectl -n kyverno wait deploy --all --for=condition=Available --timeout=300s
+
+      - name: Apply policy
+        run: |
+          kubectl apply -f policies/verify-images.yaml
+          kubectl wait clusterpolicy/verify-supply-chain --for=condition=Ready --timeout=120s
+
+      - name: Admission tests
+        run: tests/admission.sh
+
+      - name: Kyverno logs on failure
+        if: failure()
+        run: |
+          kubectl get clusterpolicy verify-supply-chain -o yaml | tail -40
+          kubectl -n kyverno logs deploy/kyverno-admission-controller --tail=200

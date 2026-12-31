@@ -1,0 +1,94 @@
+# Admission control for namespaces labelled supply-chain.hayzedak.dev/enforce=true.
+# Every container image must be:
+#   1. signed keylessly by this repo's ci.yml workflow on main,
+#   2. carry an SPDX SBOM attestation signed by the same identity, and
+#   3. (for this repo's own image) carry GitHub SLSA build provenance from that workflow.
+# Tags are rewritten to the verified digest, so what runs is exactly what was checked.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-supply-chain
+  annotations:
+    policies.kyverno.io/title: Verify signature, SBOM and provenance
+    policies.kyverno.io/category: Supply Chain Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Admits a Pod in an enforced namespace only if every image was signed by
+      the secure-supply-chain CI workflow on main, has a signed SPDX SBOM, and
+      has SLSA build provenance from that workflow. Images are pinned to the
+      verified digest.
+spec:
+  background: false
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: signature-and-sbom
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  supply-chain.hayzedak.dev/enforce: "true"
+      verifyImages:
+        - imageReferences: ["*"]
+          failureAction: Enforce
+          mutateDigest: true
+          verifyDigest: true
+          required: true
+          attestors:
+            - entries:
+                - keyless:
+                    subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
+                    issuer: https://token.actions.githubusercontent.com
+                    rekor:
+                      url: https://rekor.sigstore.dev
+          attestations:
+            - type: https://spdx.dev/Document
+              attestors:
+                - entries:
+                    - keyless:
+                        subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
+                        issuer: https://token.actions.githubusercontent.com
+                        rekor:
+                          url: https://rekor.sigstore.dev
+              conditions:
+                - all:
+                    - key: "{{ length(packages) }}"
+                      operator: GreaterThan
+                      value: 0
+                      message: the SBOM lists no packages
+
+    - name: slsa-provenance
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  supply-chain.hayzedak.dev/enforce: "true"
+      verifyImages:
+        - imageReferences: ["ghcr.io/hayzedak/secure-supply-chain*"]
+          type: SigstoreBundle
+          failureAction: Enforce
+          mutateDigest: false
+          required: true
+          attestations:
+            - type: https://slsa.dev/provenance/v1
+              attestors:
+                - entries:
+                    - keyless:
+                        subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
+                        issuer: https://token.actions.githubusercontent.com
+                        rekor:
+                          url: https://rekor.sigstore.dev
+              conditions:
+                - all:
+                    - key: "{{ buildDefinition.externalParameters.workflow.repository }}"
+                      operator: Equals
+                      value: https://github.com/Hayzedak/secure-supply-chain
+                      message: provenance is not from Hayzedak/secure-supply-chain
+                    - key: "{{ buildDefinition.externalParameters.workflow.ref }}"
+                      operator: Equals
+                      value: refs/heads/main
+                      message: provenance is not from the main branch
