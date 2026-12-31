@@ -5,7 +5,9 @@
 A reference software supply chain for a container image, built on GitHub Actions and Sigstore.
 Each image on `main` is tested, scanned, given an SBOM and SLSA build provenance, signed
 keylessly and verified, and it can be traced back to the commit and workflow run that built
-it. Tagged releases ship binaries with checksums, provenance and a signature. No signing keys or cloud
+it. Tagged releases ship binaries with checksums, provenance and a signature. A Kyverno
+admission policy, tested end to end on kind, makes sure a cluster only runs images that can
+prove all of that. No signing keys or cloud
 credentials are stored anywhere.
 
 The application is deliberately tiny (a Go HTTP service). The pipeline around it is the project.
@@ -37,6 +39,36 @@ The application is deliberately tiny (a Go HTTP service). The pipeline around it
 ```
 
 Pull requests run everything up to and including the Trivy gate, but never push or sign.
+
+## Admission control
+
+[`policies/verify-images.yaml`](policies/verify-images.yaml) is a Kyverno
+`ImageValidatingPolicy`. In any namespace labelled `supply-chain.hayzedak.dev/enforce=true`,
+a Pod is admitted only if every image:
+
+1. is signed keylessly by this repo's `ci.yml` workflow on `main` (checked against Rekor),
+2. has a signed, non-empty SPDX SBOM attestation from the same identity, and
+3. for this repo's own image, has SLSA build provenance from that workflow.
+
+Kyverno then rewrites the tag to the verified digest, so the node pulls exactly what was checked.
+
+The [admission workflow](.github/workflows/admission.yml) proves it on every policy change,
+after every publish from `main`, and daily. It creates a kind cluster, installs Kyverno from a
+checksum-verified manifest, applies the policy and runs [`tests/admission.sh`](tests/admission.sh):
+
+| Case | Expected |
+|---|---|
+| `ghcr.io/hayzedak/secure-supply-chain:latest` | Admitted, tag rewritten to `@sha256:...` |
+| `nginx` pinned by digest (not signed by us) | Rejected |
+| `cgr.dev/chainguard/static` (validly signed, but by Chainguard's workflow) | Rejected: wrong identity |
+| Unsigned image in a namespace without the label | Allowed (policy is opt-in per namespace) |
+
+```bash
+kubectl apply -f policies/verify-images.yaml
+kubectl label namespace prod supply-chain.hayzedak.dev/enforce=true
+kubectl -n prod run demo --image=ghcr.io/hayzedak/secure-supply-chain:latest
+kubectl -n prod get pod demo -o jsonpath='{.spec.containers[0].image}'   # pinned digest
+```
 
 ## Verify an image yourself
 
@@ -112,8 +144,7 @@ cd app && go test -race ./...
 
 ## Roadmap
 
-Next: Kyverno admission control that only admits images signed by this
-workflow, GitHub OIDC to AWS with no access keys, and continuous re-scanning.
+Next: GitHub OIDC to AWS with no access keys, and continuous re-scanning.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## License
