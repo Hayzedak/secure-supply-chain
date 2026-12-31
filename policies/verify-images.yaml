@@ -2,93 +2,65 @@
 # Every container image must be:
 #   1. signed keylessly by this repo's ci.yml workflow on main,
 #   2. carry an SPDX SBOM attestation signed by the same identity, and
-#   3. (for this repo's own image) carry GitHub SLSA build provenance from that workflow.
+#   3. for this repo's own image, carry SLSA build provenance from that workflow.
 # Tags are rewritten to the verified digest, so what runs is exactly what was checked.
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+#
+# ImageValidatingPolicy is Kyverno's CEL-based image policy type (policies.kyverno.io),
+# which replaces verifyImages rules in the deprecated kyverno.io/v1 ClusterPolicy.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
 metadata:
   name: verify-supply-chain
   annotations:
     policies.kyverno.io/title: Verify signature, SBOM and provenance
     policies.kyverno.io/category: Supply Chain Security
     policies.kyverno.io/severity: high
-    policies.kyverno.io/subject: Pod
-    policies.kyverno.io/description: >-
-      Admits a Pod in an enforced namespace only if every image was signed by
-      the secure-supply-chain CI workflow on main, has a signed SPDX SBOM, and
-      has SLSA build provenance from that workflow. Images are pinned to the
-      verified digest.
 spec:
-  background: false
-  webhookTimeoutSeconds: 30
-  rules:
-    - name: signature-and-sbom
-      match:
-        any:
-          - resources:
-              kinds: [Pod]
-              namespaceSelector:
-                matchLabels:
-                  supply-chain.hayzedak.dev/enforce: "true"
-      verifyImages:
-        - imageReferences: ["*"]
-          failureAction: Enforce
-          mutateDigest: true
-          verifyDigest: true
-          required: true
-          attestors:
-            - entries:
-                - keyless:
-                    subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
-                    issuer: https://token.actions.githubusercontent.com
-                    rekor:
-                      url: https://rekor.sigstore.dev
-          attestations:
-            - type: https://spdx.dev/Document
-              attestors:
-                - entries:
-                    - keyless:
-                        subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
-                        issuer: https://token.actions.githubusercontent.com
-                        rekor:
-                          url: https://rekor.sigstore.dev
-              conditions:
-                - all:
-                    - key: "{{ length(packages) }}"
-                      operator: GreaterThan
-                      value: 0
-                      message: the SBOM lists no packages
-
-    - name: slsa-provenance
-      match:
-        any:
-          - resources:
-              kinds: [Pod]
-              namespaceSelector:
-                matchLabels:
-                  supply-chain.hayzedak.dev/enforce: "true"
-      verifyImages:
-        - imageReferences: ["ghcr.io/hayzedak/secure-supply-chain*"]
-          type: SigstoreBundle
-          failureAction: Enforce
-          mutateDigest: false
-          required: true
-          attestations:
-            - type: https://slsa.dev/provenance/v1
-              attestors:
-                - entries:
-                    - keyless:
-                        subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
-                        issuer: https://token.actions.githubusercontent.com
-                        rekor:
-                          url: https://rekor.sigstore.dev
-              conditions:
-                - all:
-                    - key: "{{ buildDefinition.externalParameters.workflow.repository }}"
-                      operator: Equals
-                      value: https://github.com/Hayzedak/secure-supply-chain
-                      message: provenance is not from Hayzedak/secure-supply-chain
-                    - key: "{{ buildDefinition.externalParameters.workflow.ref }}"
-                      operator: Equals
-                      value: refs/heads/main
-                      message: provenance is not from the main branch
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        supply-chain.hayzedak.dev/enforce: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchImageReferences:
+    - glob: "*"
+  validationConfigurations:
+    mutateDigest: true
+    verifyDigest: true
+    required: true
+  attestors:
+    - name: ci
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/Hayzedak/secure-supply-chain/.github/workflows/ci.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+    - name: provenance
+      intoto:
+        type: https://slsa.dev/provenance/v1
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.ci])).all(e, e > 0)
+      message: every image must be signed by Hayzedak/secure-supply-chain ci.yml on main
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.sbom, [attestors.ci])).all(e, e > 0) &&
+        images.containers.map(image,
+          size(extractPayload(image, attestations.sbom).predicate.packages) > 0).all(e, e)
+      message: every image must have a signed, non-empty SPDX SBOM from the same workflow
+    - expression: >-
+        images.containers.filter(image, image.startsWith('ghcr.io/hayzedak/secure-supply-chain')).all(image,
+          verifyAttestationSignatures(image, attestations.provenance, [attestors.ci]) > 0)
+      message: the secure-supply-chain image must have SLSA build provenance from ci.yml on main

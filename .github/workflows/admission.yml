@@ -56,7 +56,7 @@ jobs:
           sudo install kind kubectl /usr/local/bin/ && rm kind kubectl
 
       - name: Create cluster
-        run: kind create cluster --image "$KIND_NODE_IMAGE" --wait 120s
+        run: kind create cluster -q --image "$KIND_NODE_IMAGE" --wait 120s
 
       - name: Install Kyverno (checksum-verified manifest)
         run: |
@@ -67,8 +67,13 @@ jobs:
 
       - name: Apply policy
         run: |
-          kubectl apply -f policies/verify-images.yaml
-          kubectl wait clusterpolicy/verify-supply-chain --for=condition=Ready --timeout=120s
+          # Kyverno's own policy webhook can take a few seconds to answer after the
+          # deployments report Available, so retry the apply briefly.
+          for i in $(seq 1 30); do
+            kubectl apply -f policies/verify-images.yaml && break
+            echo "webhook not ready yet ($i/30)"; sleep 5
+          done
+          kubectl wait imagevalidatingpolicy/verify-supply-chain --for=condition=Ready --timeout=180s
 
       - name: Admission tests
         run: tests/admission.sh
@@ -76,5 +81,5 @@ jobs:
       - name: Kyverno logs on failure
         if: failure()
         run: |
-          kubectl get clusterpolicy verify-supply-chain -o yaml | tail -40
+          kubectl get imagevalidatingpolicy verify-supply-chain -o yaml | tail -40
           kubectl -n kyverno logs deploy/kyverno-admission-controller --tail=200
