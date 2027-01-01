@@ -70,6 +70,17 @@ kubectl -n prod run demo --image=ghcr.io/hayzedak/secure-supply-chain:latest
 kubectl -n prod get pod demo -o jsonpath='{.spec.containers[0].image}'   # pinned digest
 ```
 
+## Publish to AWS without keys
+
+[`terraform/aws`](terraform/aws) sets up GitHub OIDC federation to AWS:
+- an IAM role that only workflow runs on this repo's `main` branch can assume,
+- a push-only policy scoped to one ECR repository,
+- an immutable, KMS-encrypted, scan-on-push ECR repository.
+
+Once `AWS_ROLE_ARN` is set as a repository variable, the `ecr` job copies the verified image
+to ECR by digest and signs it there. No AWS access keys exist anywhere. See the
+[Terraform README](terraform/aws/README.md).
+
 ## Verify an image yourself
 
 You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x or later.
@@ -144,7 +155,7 @@ cd app && go test -race ./...
 
 ## Roadmap
 
-Next: GitHub OIDC to AWS with no access keys, and continuous re-scanning.
+Next: continuous re-scanning of published digests, VEX, OpenSSF Scorecard.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## License
