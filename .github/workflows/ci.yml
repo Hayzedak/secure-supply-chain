@@ -58,6 +58,8 @@ jobs:
       attestations: write # store SLSA provenance in GitHub's attestation API (main only)
     env:
       PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,3 +193,44 @@ jobs:
             echo ""
             echo "Signed, SBOM-attested and given SLSA provenance by \`$IDENTITY\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Mirrors the verified image into ECR with AWS credentials from GitHub OIDC (no
+  # access keys), then signs it there too. Off until the repository variable
+  # AWS_ROLE_ARN is set to the role_arn output of terraform/aws.
+  ecr:
+    name: publish to ECR (OIDC, no keys)
+    runs-on: ubuntu-latest
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS STS and for cosign
+    env:
+      DIGEST: ${{ needs.image.outputs.digest }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'eu-west-1' }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'secure-supply-chain' }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Copy by digest to ECR, sign and verify
+        run: |
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password | cosign login "$registry" --username AWS --password-stdin
+          dst="${registry}/${ECR_REPOSITORY}:sha-${GITHUB_SHA}"
+          # cosign copy moves the image and its signatures/attestations; the digest is unchanged.
+          cosign copy "${IMAGE}@${DIGEST}" "$dst"
+          ref="${registry}/${ECR_REPOSITORY}@${DIGEST}"
+          cosign sign --yes "$ref"
+          cosign verify "$ref" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Published and verified: $ref" | tee -a "$GITHUB_STEP_SUMMARY"
