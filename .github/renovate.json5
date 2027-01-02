@@ -1,0 +1,85 @@
+// Dependency updates as reviewable PRs (nothing merges itself). Everything that can be
+// pinned is pinned: GitHub Actions to commit SHAs, base images to digests, Go modules
+// through go.sum, and workflow tools to exact versions.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // uses: owner/action@<sha> # vX.Y.Z, updating the SHA and the comment together
+    "helpers:pinGitHubActionDigests",
+    // FROM image:tag@sha256:... in Dockerfiles
+    "docker:pinDigests",
+    ":semanticCommitTypeAll(chore)",
+  ],
+  timezone: "Africa/Lagos",
+  schedule: ["before 9am on monday"],
+  // Let a release sit for a few days before proposing it: most bad releases and
+  // hijacked packages (like the trivy-action tags in March 2026) are caught in that window.
+  minimumReleaseAge: "3 days",
+  prConcurrentLimit: 5,
+  labels: ["dependencies"],
+  dependencyDashboard: {enabled: true},
+  // Security fixes skip the schedule and the waiting period.
+  vulnerabilityAlerts: {
+    labels: ["security"],
+    schedule: ["at any time"],
+    minimumReleaseAge: null,
+  },
+  postUpdateOptions: ["gomodTidy"],
+
+  customManagers: [
+    {
+      // `# renovate: datasource=... depName=...` above a version in workflow env blocks
+      customType: "regex",
+      description: "Tool versions in GitHub workflows",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      matchStrings: [
+        "#\\s*renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)( extractVersion=(?<extractVersion>\\S+))?\\s+\\S+: \"?(?<currentValue>[^\"\\s]+)\"?",
+      ],
+    },
+    {
+      // Container images pinned by tag and digest in workflow env blocks
+      customType: "regex",
+      description: "Digest-pinned images in GitHub workflows",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      matchStrings: [
+        "_IMAGE: (?<depName>[a-z0-9./-]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})",
+      ],
+      datasourceTemplate: "docker",
+    },
+  ],
+
+  packageRules: [
+    {
+      description: "Tool bumps with a pinned checksum need the SHA-256 updated by hand; CI fails until it is",
+      matchManagers: ["custom.regex"],
+      matchDepNames: ["aquasecurity/trivy", "kubernetes-sigs/kind", "kubernetes/kubernetes", "kyverno/kyverno"],
+      prBodyNotes: [
+        "Action needed: update the matching `*_SHA256` in the workflow from the release's checksums file. CI fails until you do (on purpose).",
+      ],
+    },
+    {
+      description: "One weekly PR for GitHub Actions minor, patch and digest updates",
+      matchManagers: ["github-actions"],
+      matchUpdateTypes: ["minor", "patch", "digest"],
+      groupName: "GitHub Actions",
+    },
+    {
+      description: "Base image digests: group the build and runtime images",
+      matchManagers: ["dockerfile"],
+      matchUpdateTypes: ["digest", "patch", "minor"],
+      groupName: "Base images",
+    },
+    {
+      description: "Terraform AWS provider minor and patch",
+      matchManagers: ["terraform"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "Terraform (AWS)",
+    },
+    {
+      description: "Go toolchain: keep go.mod and the build image in step",
+      matchDepNames: ["go", "golang", "docker.io/library/golang"],
+      groupName: "Go toolchain",
+    },
+  ],
+}
