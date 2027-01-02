@@ -18,9 +18,13 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/hayzedak/secure-supply-chain
+  # renovate: datasource=github-releases depName=aquasecurity/trivy extractVersion=^v(?<version>.+)$
   TRIVY_VERSION: 0.77.0
   TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  # renovate: datasource=github-releases depName=sigstore/cosign
   COSIGN_VERSION: v3.1.7
+  # renovate: datasource=go depName=golang.org/x/vuln
+  GOVULNCHECK_VERSION: v1.11.0
   HADOLINT_IMAGE: hadolint/hadolint:v2.18.0@sha256:e4093683fae651e75680fc691340cc9c1b800f207c9f7a87e60d25658bd8ae57
 
 jobs:
@@ -42,6 +46,9 @@ jobs:
           test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
           go vet ./...
           go test -race -count=1 ./...
+      - name: govulncheck (known vulnerabilities in code paths the app actually calls)
+        working-directory: app
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
       - name: hadolint
         run: docker run --rm -i "$HADOLINT_IMAGE" < Dockerfile
 
@@ -106,10 +113,10 @@ jobs:
           sarif_file: trivy.sarif
           category: trivy-image
 
-      - name: Trivy gate (fail on fixable HIGH/CRITICAL)
+      - name: Trivy gate (fail on fixable HIGH/CRITICAL not covered by VEX)
         run: |
           trivy image --skip-version-check --skip-db-update --severity HIGH,CRITICAL \
-            --ignore-unfixed --exit-code 1 "scan-me:${{ github.sha }}"
+            --ignore-unfixed --vex .vex/app.openvex.json --exit-code 1 "scan-me:${{ github.sha }}"
 
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
