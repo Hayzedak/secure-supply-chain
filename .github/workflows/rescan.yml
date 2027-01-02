@@ -1,0 +1,110 @@
+name: rescan
+
+# A clean scan at build time only means "clean against what was known that day".
+# This re-scans the image that is published right now against today's vulnerability
+# data, and keeps one tracking issue up to date:
+#   - new fixable HIGH/CRITICAL findings (not covered by .vex/) -> open or update the issue
+#   - clean again -> comment and close it
+
+on:
+  push:
+    paths: [.vex/**, .github/workflows/rescan.yml]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/hayzedak/secure-supply-chain:latest
+  # renovate: datasource=github-releases depName=aquasecurity/trivy extractVersion=^v(?<version>.+)$
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  LABEL: vuln-rescan
+
+jobs:
+  rescan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # open, update and close the tracking issue
+      security-events: write # refresh the code scanning results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSLo trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c -
+          tar xzf trivy.tgz trivy && sudo install trivy /usr/local/bin/trivy && rm trivy trivy.tgz
+
+      - name: Resolve the published digest
+        id: ref
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "ref=${IMAGE%:*}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Scanning ${IMAGE%:*}@${digest}"
+
+      - name: Scan (fresh vulnerability data)
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          trivy image --skip-version-check --format sarif --output rescan.sarif "$REF"
+          trivy image --skip-version-check --skip-db-update --severity HIGH,CRITICAL --ignore-unfixed \
+            --vex .vex/app.openvex.json --format json --output findings.json "$REF"
+          jq -r '[.Results[]?.Vulnerabilities[]?] | length' findings.json > count.txt
+          jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? |
+            "| \(.VulnerabilityID) | \(.Severity) | \(.PkgName) \(.InstalledVersion) | \(.FixedVersion) | \($t) |"' \
+            findings.json | sort -u > rows.md
+          echo "Fixable HIGH/CRITICAL findings: $(cat count.txt)"
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('rescan.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: rescan.sarif
+          category: trivy-rescan
+
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.ref.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          count=$(cat count.txt)
+          gh label create "$LABEL" --color B60205 --description "Found by the scheduled image re-scan" --force > /dev/null
+          issue=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+
+          if [ "$count" -gt 0 ]; then
+            {
+              echo "The published image has **$count** fixable HIGH/CRITICAL finding(s) that were not known when it was built."
+              echo ""
+              echo "Image: \`$REF\`"
+              echo ""
+              echo "| ID | Severity | Package | Fixed in | Target |"
+              echo "|---|---|---|---|---|"
+              cat rows.md
+              echo ""
+              echo "Fix: bump the affected base image or module and let CI rebuild, or, if the code path is"
+              echo "not reachable, record a justified statement in \`.vex/app.openvex.json\`."
+              echo ""
+              echo "Run: $RUN_URL"
+            } > body.md
+            if [ -n "$issue" ]; then
+              gh issue edit "$issue" --body-file body.md > /dev/null
+              gh issue comment "$issue" --body "Still present on $(date -u +%F). $RUN_URL" > /dev/null
+              echo "Updated issue #$issue"
+            else
+              gh issue create --title "Published image has new fixable vulnerabilities" \
+                --label "$LABEL" --body-file body.md
+            fi
+          elif [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "Re-scan is clean on $(date -u +%F): $REF. $RUN_URL" > /dev/null
+            echo "Closed issue #$issue"
+          else
+            echo "Clean, nothing to do."
+          fi

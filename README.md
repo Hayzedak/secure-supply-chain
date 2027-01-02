@@ -1,6 +1,8 @@
 # secure-supply-chain
 
 [![ci](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/ci.yml/badge.svg)](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/ci.yml)
+[![admission](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/admission.yml/badge.svg)](https://github.com/Hayzedak/secure-supply-chain/actions/workflows/admission.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Hayzedak/secure-supply-chain/badge)](https://scorecard.dev/viewer/?uri=github.com/Hayzedak/secure-supply-chain)
 
 A reference software supply chain for a container image, built on GitHub Actions and Sigstore.
 Each image on `main` is tested, scanned, given an SBOM and SLSA build provenance, signed
@@ -81,6 +83,16 @@ Once `AWS_ROLE_ARN` is set as a repository variable, the `ecr` job copies the ve
 to ECR by digest and signs it there. No AWS access keys exist anywhere. See the
 [Terraform README](terraform/aws/README.md).
 
+## Staying secure after release
+
+| What | How |
+|---|---|
+| Daily re-scan | [`rescan.yml`](.github/workflows/rescan.yml) scans the image that's published right now against fresh vulnerability data. New fixable HIGH/CRITICAL findings open (or update) one tracking issue labelled `vuln-rescan`, which closes itself once a re-scan is clean. |
+| Reachability | `govulncheck` in CI only reports Go vulnerabilities in functions the app actually calls. |
+| Accepted risk | [`.vex/app.openvex.json`](.vex/README.md) (OpenVEX) records findings that were analysed and don't affect the image. Trivy applies it in the gate and the re-scan, and the full report still shows everything. |
+| Updates | [Renovate](.github/renovate.json5) proposes weekly PRs that keep actions pinned to SHAs and images to digests, after a 3-day waiting period. Security fixes skip the wait. The config is validated in CI. |
+| Posture | [OpenSSF Scorecard](.github/workflows/scorecard.yml) grades the repo weekly and on every push to main (badge above). |
+
 ## Verify an image yourself
 
 You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x or later.
@@ -155,8 +167,7 @@ cd app && go test -race ./...
 
 ## Roadmap
 
-Next: continuous re-scanning of published digests, VEX, OpenSSF Scorecard.
-See [docs/roadmap.md](docs/roadmap.md).
+All five phases are done. See [docs/roadmap.md](docs/roadmap.md).
 
 ## License
 
